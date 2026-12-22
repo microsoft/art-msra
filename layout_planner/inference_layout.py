@@ -29,11 +29,11 @@ def buildmodel(device='cuda:0',**kwargs):
     quantizer_version = kwargs.get('quantizer_version', 'v4')
 
     set_seed(seed)
-    old_tokenizer = AutoTokenizer.from_pretrained(input_model, trust_remote_code=True)
+    old_tokenizer = AutoTokenizer.from_pretrained(input_model, trust_remote_code=False)
     old_vocab_size = len(old_tokenizer)
     print(f"Old vocab size: {old_vocab_size}")
     
-    tokenizer = AutoTokenizer.from_pretrained(resume, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(resume, trust_remote_code=False)
 
     new_vocab_size = len(tokenizer)
     print(f"New vocab size: {new_vocab_size}")
@@ -57,7 +57,7 @@ def buildmodel(device='cuda:0',**kwargs):
     model_args.load_in_4bit = kwargs.get('load_in_4bit', False)
  
     print(f"Resuming from checkpoint {resume}, Waiting to ready")
-    model = LayoutModel.from_pretrained(resume, config=model_args).to(device)
+    model = LayoutModel.from_pretrained(resume, config=model_args, use_safetensors=True).to(device)
 
     return model, quantizer, tokenizer
 
