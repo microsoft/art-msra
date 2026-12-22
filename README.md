@@ -26,3 +26,12 @@ As a result:
 
 
 
+
+Security maintenance: inference requires PyTorch >=2.6 and safetensors model/LoRA
+exports. Local `.pth` files must contain tensor state dicts (under `model` for
+the transparent VAE); custom objects and model-supplied Python are rejected.
+Existing `.py` configs are read as data: inference fields must be Python literals,
+with a single `_base_` path supported; unused training assignments are ignored.
+Use `max_layer_num = 52` instead of an expression such as `50 + 2`. Config imports
+and executable statements are rejected. FLUX uses fixed installed component
+classes; model indexes cannot substitute custom Python pipelines.

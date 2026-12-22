@@ -15,7 +15,7 @@ resolution = 512
 rank = 64
 text_encoder_rank = 64
 train_text_encoder = False
-max_layer_num = 50 + 2
+max_layer_num = 52
 learnable_proj = True
 
 ### Training Settings

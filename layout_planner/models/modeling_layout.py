@@ -126,7 +126,8 @@ class LayoutModel(PreTrainedModel):
             opt_version,
             quantization_config=quantization_config,
             device_map=device_map,
-            trust_remote_code=True,
+            trust_remote_code=False,
+            use_safetensors=True,
             attn_implementation="flash_attention_2",
             torch_dtype=torch.bfloat16,
         )

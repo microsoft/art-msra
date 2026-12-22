@@ -14,6 +14,9 @@
 # See the License for the specific language governing permissions and
 
 import os
+import ast
+import shutil
+from types import SimpleNamespace
 import sys
 import math
 import random
@@ -21,13 +24,13 @@ import argparse
 import numpy as np
 from PIL import Image
 from tqdm import tqdm
-from mmengine.config import Config
 
 import torch
 import torch.utils.checkpoint
 from torchvision.utils import save_image
 
-from diffusers import FluxTransformer2DModel
+from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, FluxTransformer2DModel
+from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
 from diffusers.utils import check_min_version
 from diffusers.configuration_utils import FrozenDict
 from diffusers.loaders.peft import _SET_ADAPTER_SCALE_FN_MAPPING
@@ -50,6 +53,32 @@ def seed_everything(seed):
     torch.backends.cudnn.deterministic = True
 
 
+def _read_inference_config(path, depth=0):
+    # Parse only inference data; never execute Python config files or imports.
+    if depth >= 8:
+        raise ValueError("Config inheritance is cyclic or too deep")
+    with open(path, "rb") as stream:
+        source = stream.read(65537)
+    if len(source) > 65536:
+        raise ValueError("Config exceeds 64 KiB")
+    fields = {"_base_", "pretrained_model_name_or_path", "transformer_varient",
+              "revision", "variant", "cache_dir", "resolution", "max_layer_num"}
+    data = {}
+    for statement in ast.parse(source, filename=str(path)).body:
+        if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)):
+            raise ValueError("Configs may contain only assignments")
+        name = statement.targets[0].id
+        if name in fields:
+            data[name] = ast.literal_eval(statement.value)
+    base = data.pop("_base_", None)
+    if base is not None:
+        if not isinstance(base, str) or not base:
+            raise ValueError("_base_ must be a single config path")
+        data = {**_read_inference_config(os.path.join(os.path.dirname(path), base), depth + 1), **data}
+    return data
+
+
 def parse_config(path=None):
     
     if path is None:
@@ -57,7 +86,20 @@ def parse_config(path=None):
         parser.add_argument('config_dir', type=str)
         args = parser.parse_args()
         path = args.config_dir
-    config = Config.fromfile(path)
+    data = _read_inference_config(path)
+    for name in ("pretrained_model_name_or_path", "transformer_varient"):
+        if name == "transformer_varient" and name not in data:
+            continue
+        if not isinstance(data.get(name), str) or not data[name].strip():
+            raise ValueError(f"{name} must be a non-empty model name or path")
+    for name in ("resolution", "max_layer_num"):
+        if type(data.get(name)) is not int or data[name] <= 0:
+            raise ValueError(f"{name} must be a positive integer literal")
+    for name in ("revision", "variant", "cache_dir"):
+        value = data.setdefault(name, None)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{name} must be a string or None")
+    config = SimpleNamespace(**data)
     
     config.config_dir = path
 
@@ -80,7 +122,8 @@ def initialize_pipeline(config, args):
         revision=config.revision, 
         variant=config.variant,
         torch_dtype=torch.bfloat16,
-        cache_dir=config.get("cache_dir", None),
+        cache_dir=config.cache_dir,
+        use_safetensors=True,
     )
     
     # Configure the custom Transformer model
@@ -93,35 +136,42 @@ def initialize_pipeline(config, args):
 
     # Fuse initial LoRA weights
     if args.pre_fuse_lora_dir is not None:
-        lora_state_dict = CustomFluxPipelineCfg.lora_state_dict(args.pre_fuse_lora_dir)
+        lora_state_dict = CustomFluxPipelineCfg.lora_state_dict(args.pre_fuse_lora_dir, use_safetensors=True)
         CustomFluxPipelineCfg.load_lora_into_transformer(lora_state_dict, None, transformer)
         transformer.fuse_lora(safe_fusing=True)
         transformer.unload_lora() # Unload LoRA parameters
 
     # Load layer_pe weights
     layer_pe_path = os.path.join(args.ckpt_dir, "layer_pe.pth")
-    layer_pe = torch.load(layer_pe_path)
+    layer_pe = torch.load(layer_pe_path, weights_only=True)
     missing_keys, unexpected_keys = transformer.load_state_dict(layer_pe, strict=False)
 
     # Initialize the custom pipeline
     pipeline_type = CustomFluxPipelineCfg
-    pipeline = pipeline_type.from_pretrained(
-        config.pretrained_model_name_or_path,
+    # Use fixed, installed FLUX component classes. Older Diffusers versions can
+    # execute local custom pipeline code from model_index.json even without a
+    # trust_remote_code opt-in, so do not delegate class selection to the export.
+    source = config.pretrained_model_name_or_path
+    common = dict(revision=config.revision, cache_dir=config.cache_dir)
+    weights = dict(common, variant=config.variant, torch_dtype=torch.bfloat16, use_safetensors=True)
+    pipeline = pipeline_type(
         transformer=transformer,
-        revision=config.revision,
-        variant=config.variant,
-        torch_dtype=torch.bfloat16,
-        cache_dir=config.get("cache_dir", None),
+        scheduler=FlowMatchEulerDiscreteScheduler.from_pretrained(source, subfolder="scheduler", **common),
+        vae=AutoencoderKL.from_pretrained(source, subfolder="vae", **weights),
+        text_encoder=CLIPTextModel.from_pretrained(source, subfolder="text_encoder", **weights),
+        text_encoder_2=T5EncoderModel.from_pretrained(source, subfolder="text_encoder_2", **weights),
+        tokenizer=CLIPTokenizer.from_pretrained(source, subfolder="tokenizer", **common),
+        tokenizer_2=T5TokenizerFast.from_pretrained(source, subfolder="tokenizer_2", **common),
     ).to(torch.device("cuda", index=args.gpu_id))
     pipeline.enable_model_cpu_offload(gpu_id=args.gpu_id) # Save GPU memory
 
     # Load LoRA weights
-    pipeline.load_lora_weights(args.ckpt_dir, adapter_name="layer")
+    pipeline.load_lora_weights(args.ckpt_dir, adapter_name="layer", use_safetensors=True)
 
     # Load additional LoRA weights
     if args.extra_lora_dir is not None:
         _SET_ADAPTER_SCALE_FN_MAPPING["CustomFluxTransformer2DModel"] = _SET_ADAPTER_SCALE_FN_MAPPING["FluxTransformer2DModel"]
-        pipeline.load_lora_weights(args.extra_lora_dir, adapter_name="extra")
+        pipeline.load_lora_weights(args.extra_lora_dir, adapter_name="extra", use_safetensors=True)
         pipeline.set_adapters(["layer", "extra"], adapter_weights=[1.0, 0.5])
 
     return pipeline
@@ -189,7 +239,9 @@ def test(args):
     sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
     transp_vae = CustomVAE()
     transp_vae_path = args.transp_vae_ckpt
-    missing, unexpected = transp_vae.load_state_dict(torch.load(transp_vae_path)['model'], strict=False)
+    missing, unexpected = transp_vae.load_state_dict(
+        torch.load(transp_vae_path, weights_only=True)['model'], strict=False
+    )
     transp_vae.eval()
 
     test_samples = [
@@ -239,8 +291,16 @@ def test(args):
         images = output.images   # list of PIL, len=layers
         rgba_images = [Image.fromarray(arr, 'RGBA') for arr in rgba_output]
 
-        os.makedirs(os.path.join(args.save_dir, this_index), exist_ok=True)
-        os.system(f"rm -rf {os.path.join(args.save_dir, this_index)}/*")
+        output_dir = os.path.join(args.save_dir, this_index)
+        os.makedirs(output_dir, exist_ok=True)
+        with os.scandir(output_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.unlink(entry.path)
         for frame_idx, frame_pil in enumerate(images):
             frame_pil.save(os.path.join(args.save_dir, this_index, f"layer_{frame_idx}.png"))
             if frame_idx == 0:
